@@ -4,6 +4,8 @@ import { assertNever } from '#shared/connection'
 
 const props = defineProps<{
   kind: InstanceKind
+  /** The connection the token is bound to; its id makes this connector's URL unique. */
+  instanceId: string
   /**
    * The plaintext token, known only in the moment it is minted. Everywhere else
    * it is null and every value carrying it is masked and not copyable.
@@ -38,7 +40,8 @@ const agent = computed<Agent>({
   set: (value) => { stored.value = value },
 })
 
-const { origin, connectorUrl, bearerUrl } = useConnectorUrl()
+const { origin, connectorUrl, bearerUrl: bearerUrlFor } = useConnectorUrl()
+const bearerUrl = computed(() => bearerUrlFor(props.instanceId))
 
 const known = computed(() => Boolean(props.token))
 const url = computed(() => connectorUrl(props.token))
@@ -259,7 +262,7 @@ const localOrigin = computed(() => {
           </h3>
           <p class="text-sm">
             The token travels in the header, so it stays out of the URL, the client's settings
-            and its logs. Point the client at the plain endpoint.
+            and its logs. Point the client at this connection's endpoint.
           </p>
           <Label>Endpoint</Label>
           <CopyableSnippet :value="bearerUrl" aria-label="Copy endpoint URL" />

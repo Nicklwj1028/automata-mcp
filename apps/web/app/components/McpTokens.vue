@@ -810,6 +810,7 @@ function statusOf(token: TokenRow) {
     <HowToConnectDialog
       :open="Boolean(howTo)"
       :kind="kind"
+      :instance-id="instanceId"
       :label="howTo?.label"
       :scope="howTo?.scope"
       :tools="catalogueTools"
@@ -831,6 +832,6 @@ function statusOf(token: TokenRow) {
       @update:open="value => { if (!value) clientsOf = null }"
     />
 
-    <RevealTokenDialog :token="revealed" :kind="kind" :scope="revealedScope" :tools="catalogueTools" @close="revealed = null" />
+    <RevealTokenDialog :token="revealed" :kind="kind" :instance-id="instanceId" :scope="revealedScope" :tools="catalogueTools" @close="revealed = null" />
   </section>
 </template>
