@@ -56,6 +56,7 @@ pnpm test:pg-guard    # SQL guard's reaching-builtin gate (node --test)
 pnpm test:rate-limit  # MCP rate limit: body counting + bucket arithmetic (node --test)
 pnpm test:analytics   # PostHog privacy options + URL scrubbing (node --test)
 pnpm test:throttle    # sign-in/code throttles can't be flushed (node --test)
+pnpm test:interactive # WhatsApp buttons/list/template text in reads (node --test)
 pnpm build            # production build -> apps/web/.output/
 pnpm listings:check   # directory listings agree with package.json version + tool names
 pnpm release:version X.Y.Z   # write version into package.json + every listing
@@ -64,7 +65,7 @@ pnpm cloud:crm-backfill      # one-off Brevo upsert of every user (hosted)
 pnpm services:down / :logs / :ps
 ```
 
-Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options and the attempt log, nothing else) only automated checks.
+Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` + `pnpm test:interactive` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options, the attempt log and the interactive-message text, nothing else) only automated checks.
 
 ## Environment
 
@@ -100,7 +101,7 @@ apps/web/                    Nuxt 4 app. srcDir = app/. Own Dockerfile (context 
                              mcp-kind-tool, mcp-clients, mcp-rate-limit, token-bucket, redis, tool-calls, telegram, telegram-db,
                              telegram-instances, imap-client, imap-sync, imap-db, unpaired-reaper, lid-guard,
                              email-verification, password-reset,
-                             mail-format, whatsapp-groups, whatsapp-identity, mfa, totp,
+                             mail-format, whatsapp-groups, whatsapp-identity, whatsapp-interactive, mfa, totp,
                              webauthn, entitlements, hosted-events, cloud, mcp-scope, send-ack,
                              signup-policy, login-throttle, lookup-cache, deadline,
                              body-limit, search-terms, html-text, pg-socket, shared-cache,
@@ -289,7 +290,9 @@ Four facts about discovery, verified against 0.19.0, not worth rediscovering:
 
 Four easy-to-break-later points. **`protocolMessage.type` is integer, absent means REVOKE** — proto3 omits zero, so deletion arrives with no `type`; reading as "unknown, keep" surfaces every deletion as empty message — the bug this fixes. Same trap in `secretEncType`, why `UnreadableReason` has second `'encrypted-content'` value rather than asserting edit it can't show. **None of it can move into `where.messageType`**: column carries no subtype, so excluding `protocolMessage` upstream deletes every edit with bookkeeping, and `associatedChildMessage` must be kept — so drop is local, `total` (and `totalMatching`) overcounts by dropped amount, count reported not subtracted. Subtracting right for one page, confidently wrong across range. **`hasMore` still counted on `records`**, before reaction and control-record filters, else bookkeeping-heavy page reads as end of conversation. In `searchMessages()` nested `COALESCE` arms name **explicit paths only** — `$.**` recursive jsonb path would match `contextInfo.quotedMessage.conversation`, making reply findable by quoted text = misattribution by construction.
 
-Deliberate non-goals, not oversights: deletion dropped like any control record, not surfaced as "retracted" (original row stays with text, nothing marks it); `ephemeralMessage` and `viewOnceMessage*` family *not* unwrapped — flattening view-once photo to bare `[image]` presents it as ordinary photo; honest version needs own marker; album items surfaced individually, not grouped by `messageContextInfo.messageAssociation.parentMessageKey`.
+Deliberate non-goals, not oversights: deletion dropped like any control record, not surfaced as "retracted" (original row stays with text, nothing marks it); `ephemeralMessage` and `viewOnceMessage*` family *not* unwrapped — flattening view-once photo to bare `[image]` presents it as ordinary photo; honest version needs own marker (one exception: view-once around an interactive message, below); album items surfaced individually, not grouped by `messageContextInfo.messageAssociation.parentMessageKey`.
+
+**Interactive messages read as text (`whatsapp-interactive.ts`, no imports, `pnpm test:interactive`).** `buttonsMessage`, `listMessage`, `templateMessage`, `interactiveMessage` (native flow, carousel) and their replies (`buttonsResponseMessage`, `listResponseMessage`, `templateButtonReplyMessage`, `interactiveResponseMessage`) had no `text` before — caller saw a bot answer, not what it asked. `previewOf` falls through to `interactivePreview`: `[buttons] question` … `[options] A | B`, `[button reply] A`. Prompt ids never shown (caller answers with text; id reads like something to send); `buttonParamsJson` parsed only ≤ 10k chars, options ≤ 50, cards ≤ 10. `classifyContent` looks through a `viewOnceMessage*` wrapper **only** when it holds one of these (`viewOnceInteractive`) — Baileys-based bots use it as carrier; view-once photo stays wrapped. **Search doesn't match them**: `messageBody()` is the `message_body_trgm` index definition, so adding arms = operator index rebuild; deferred.
 
 **Image sends: `send-image.ts` = only way bytes enter a send.** `send-whatsapp-image` / `send-telegram-image` take `imageUrl` or `imageBase64` (exactly one), own tools so tokens scoped to text sends don't gain images; recipient checks (LID guard, scope, username resolve) run **before** the download. Rules easy to undo: **we fetch, backend never does** — Evolution's `sendMedia` and teleproto's `sendFile` both take a URL and would download it from our private network, so they get base64/bytes only, never the URL. Fetch **pinned** (`node:http(s)` dialled at `assertPublicUrl`'s address, URL host as SNI + `Host`; each of ≤ 3 redirects re-guarded), one 20 s deadline over every hop + body, body counted against `MAX_SEND_IMAGE_BYTES` (5 MiB) as it arrives, no decompression. **Type from magic bytes, JPEG/PNG only** — `content-type` ignored; teleproto uploads as photo only by `.jpg`/`.png` name (`utils.isImage`), WebP/GIF become document/sticker, stock 2.3.7 doesn't convert (fork sharps everything to JPEG). Disclaimer appended to caption (alone when no caption). Bridge route `POST /sessions/:id/send-photo` has its own body cap (`maxBody`, read only after auth); older bridge = generic 404 → 503 "bridge too old". Both `expensive`. `sendToolsOf()` (`useTokenScope.ts`) lists both send tools per kind for the disclaimer field.
 
