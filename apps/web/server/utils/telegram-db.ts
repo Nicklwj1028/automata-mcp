@@ -2,6 +2,7 @@ import type { Sql } from 'postgres'
 import type { AppInstance } from './app-db'
 import type { McpScope } from './mcp-scope'
 import type { SharedPool } from './pg-pool'
+import { PRIMARY_TELEGRAM_BRIDGE } from './telegram-bridges'
 
 /**
  * Read-only access to a Telegram bridge's database — every Telegram message this
@@ -94,9 +95,13 @@ export type TelegramSearchHit = {
   text: string
 }
 
-/** Whether the deployment's own bridge database is configured. */
-export function telegramDatabaseConfigured(): boolean {
-  return Boolean(useRuntimeConfig().telegramDatabaseUrl)
+/**
+ * The deployment bridges that have no reader URL for their database, by name.
+ * The boot check announces them; with only the primary configured this is
+ * `['default']` exactly when `NUXT_TELEGRAM_DATABASE_URL` is unset, as before.
+ */
+export function telegramBridgesWithoutDatabase(): string[] {
+  return deploymentTelegramBridges().filter(bridge => !bridge.databaseUrl).map(bridge => bridge.name)
 }
 
 export function canReadTelegramMessages(instance: AppInstance): boolean {
@@ -106,26 +111,36 @@ export function canReadTelegramMessages(instance: AppInstance): boolean {
 /**
  * Which database this connection's chats are in. The only place the precedence
  * rule lives, mirroring `messageDbUrlFor`: the row's own URL wins and is
- * guarded; a connection on the deployment's bridge falls back to the
- * deployment's reader URL, unguarded because it is our own infrastructure and
- * `net-guard` would rightly refuse it; anything else has no answer.
+ * guarded; a connection on one of the deployment's bridges falls back to
+ * **that bridge's** reader URL, unguarded because it is our own infrastructure
+ * and `net-guard` would rightly refuse it; anything else has no answer.
+ *
+ * `pool` keys the shared pool per bridge: the primary keeps `tg:default`, an
+ * extra bridge gets `tg:default:<name>`. One key per database matters — the
+ * pool cache treats a different URL under one key as a rotated secret and
+ * would rebuild the pool on every alternating read.
  */
-function telegramDbUrlFor(instance: AppInstance): { url: string, guard: boolean } | undefined {
-  if (instance.telegram_db_url) return { url: instance.telegram_db_url, guard: true }
-  if (!onDeploymentBridge(instance)) return undefined
-  const url = useRuntimeConfig().telegramDatabaseUrl
-  return url ? { url, guard: false } : undefined
+function telegramDbUrlFor(instance: AppInstance): { url: string, guard: boolean, pool: string } | undefined {
+  if (instance.telegram_db_url) return { url: instance.telegram_db_url, guard: true, pool: `tg:${instance.id}` }
+  const bridge = deploymentBridgeOf(instance)
+  if (!bridge?.databaseUrl) return undefined
+  const pool = bridge.name === PRIMARY_TELEGRAM_BRIDGE ? 'tg:default' : `tg:default:${bridge.name}`
+  return { url: bridge.databaseUrl, guard: false, pool }
 }
 
 async function telegramDbFor(instance: AppInstance): Promise<SharedPool> {
   const resolved = telegramDbUrlFor(instance)
   if (!resolved) {
     if (onDeploymentBridge(instance)) {
+      const bridge = deploymentBridgeOf(instance)
+      const setting = !bridge || bridge.name === PRIMARY_TELEGRAM_BRIDGE
+        ? 'NUXT_TELEGRAM_DATABASE_URL'
+        : `"databaseUrl" of bridge "${bridge.name}" in NUXT_TELEGRAM_EXTRA_BRIDGES`
       console.error(
-        '[telegram-db] NUXT_TELEGRAM_DATABASE_URL is not set — Telegram chats cannot be listed, '
+        `[telegram-db] ${setting} is not set — Telegram chats cannot be listed, `
         + 'read or searched for connections on this deployment\'s bridge.',
       )
-      throw createError({ statusCode: 500, statusMessage: 'NUXT_TELEGRAM_DATABASE_URL is not set' })
+      throw createError({ statusCode: 500, statusMessage: `${setting} is not set` })
     }
     throw createError({
       statusCode: 501,
@@ -136,12 +151,12 @@ async function telegramDbFor(instance: AppInstance): Promise<SharedPool> {
   }
 
   const sql = await keyedPool(
-    resolved.guard ? `tg:${instance.id}` : 'tg:default',
+    resolved.pool,
     resolved.url,
     { guard: resolved.guard, max: 3, statementTimeoutMs: STATEMENT_TIMEOUT_MS, readOnly: true },
   )
-  // Shared by every connection on our own bridge: one statement in flight per
-  // connection, as `evolutionDbFor` (GHSA-fpmx-gmx5-84vc).
+  // Shared by every connection on the same one of our bridges: one statement in
+  // flight per connection, as `evolutionDbFor` (GHSA-fpmx-gmx5-84vc).
   return sharedPoolFor(sql, !resolved.guard, `tg:${instance.id}`)
 }
 
