@@ -807,11 +807,12 @@ a note. It keeps reaching only that half until you tick the row, and the model
 is told part of the conversation is outside its scope. A link never lets a
 token reach an id that wasn't ticked.
 
-On a bring-your-own Evolution server with `DATABASE_SAVE_IS_ON_WHATSAPP=true`,
-Evolution may resolve a LID to the phone-number JID it has linked it to. For a
-token scoped only to the LID chat, sending to that LID is then refused, because
-the message would go to the phone-number id. The refusal says so. Ticking the
-person's row so both ids are included, or turning the setting off, avoids it.
+With Evolution's on-WhatsApp cache on (`DATABASE_SAVE_IS_ON_WHATSAPP=true`, our
+deployments' setting, and the fork image's default even when unset), Evolution
+may resolve a LID to the phone-number JID it has linked it to. For a token
+scoped only to the LID chat, sending to that LID is then refused, because the
+message would go to the phone-number id. The refusal says so. Ticking the
+person's row so both ids are included avoids it.
 
 ## Stuck reconnecting (`conflict: replaced`)
 
