@@ -452,8 +452,14 @@ the dashboard's message filter read every message of the account on every
 search, and open each message's stored payload to find its text. On an account
 with 1.3M messages, that was about 330 MB read per search, and some searches
 timed out. A trigram index on the message text lets Postgres read only the
-messages that contain the words. It needs `pg_trgm`; find its schema as shown
-under `"IsOnWhatsapp"` below, and qualify the operator class the same way:
+messages that contain the words. It needs `pg_trgm`; find the schema it lives in
+and qualify the operator class with it:
+
+```sql
+-- where pg_trgm lives; the Telegram bridge installs it in the telegram schema
+SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+WHERE e.extname = 'pg_trgm';
+```
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS message_body_trgm
@@ -486,6 +492,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS message_body_trgm
 ANALYZE "Message";
 ```
 
+Replace `telegram` with the schema the first query names. Without the
+qualifier, the statement fails with `operator class "gin_trgm_ops" does not
+exist for access method "gin"`. If the query returns no row, run
+`CREATE EXTENSION pg_trgm SCHEMA public;` first and use `public.gin_trgm_ops`.
+An index built on the `telegram` copy depends on that schema: dropping it with
+`CASCADE` drops this index too, without a word.
+
 Copy the expression exactly. Postgres uses the index only for a query whose
 expression is identical to it, and the app's searches use this one. A copy that
 differs in any arm or in their order is never used, and searches stay as slow as
@@ -505,8 +518,11 @@ What to expect:
 - It costs disk (expect something like 1–2 GB on a table of a few million
   messages) and a little time on every insert.
 
-Check `indisvalid` as for the `"IsOnWhatsapp"` index below. To see that searches
-use it, run a typical two-word search on your largest account:
+Check that
+`SELECT indisvalid FROM pg_index WHERE indexrelid = 'message_body_trgm'::regclass`
+is `t`. A failed concurrent build leaves an invalid index behind; drop it with
+`DROP INDEX CONCURRENTLY` and build it again. To see that searches use it, run
+a typical two-word search on your largest account:
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -535,31 +551,35 @@ The first reads every row. Run it at a quiet hour.
 Two more changes, both for Evolution's own queries rather than this app's. Make
 them as a superuser too.
 
-**Index `"IsOnWhatsapp"."jidOptions"`.** With `DATABASE_SAVE_IS_ON_WHATSAPP` on,
-Evolution looks numbers up with
+**Index `"IsOnWhatsapp"."jidOptions"` (stock 2.3.7 only).** With
+`DATABASE_SAVE_IS_ON_WHATSAPP` on, stock 2.3.7 looks numbers up with
 `WHERE "jidOptions"::text LIKE $1 OR "remoteJid" = $2`. `"remoteJid"` has a
 unique index, but `"jidOptions"` has none, so every lookup reads the whole
 table. On one deployment it was the most expensive statement on the server. A
 trigram index lets Postgres answer the `OR` with a `BitmapOr` instead:
 
 ```sql
--- where pg_trgm lives; the Telegram bridge installs it in the telegram schema
-SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
-WHERE e.extname = 'pg_trgm';
-
 CREATE INDEX CONCURRENTLY IF NOT EXISTS isonwhatsapp_jidoptions_trgm
   ON "IsOnWhatsapp" USING gin ("jidOptions" telegram.gin_trgm_ops);
 ```
 
-Qualify `gin_trgm_ops` with the schema the first query names. Without the
-qualifier, the statement fails with `operator class "gin_trgm_ops" does not
-exist for access method "gin"`. If the query returns no row, run
-`CREATE EXTENSION pg_trgm SCHEMA public;` first and use `public.gin_trgm_ops`.
-An index built on the `telegram` copy depends on that schema: dropping it with
-`CASCADE` drops this index too, without a word. Check that
-`SELECT indisvalid FROM pg_index WHERE indexrelid = 'isonwhatsapp_jidoptions_trgm'::regclass`
-is `t`. A failed concurrent build leaves an invalid index behind; drop it with
-`DROP INDEX CONCURRENTLY` and build it again.
+Qualify `gin_trgm_ops` as for `message_body_trgm` above, and check
+`indisvalid` the same way.
+
+Don't build it on the fork. Since 3.0.0 the fork matches whole `jidOptions`
+entries instead of a `LIKE`, served by its own index
+(`IsOnWhatsapp_jidOptions_elements_idx`, created by its migrations;
+[#32](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/32)).
+On the fork the trigram index is never used, and it slows every write to the
+table. Its 3.4.1 migration drops `isonwhatsapp_jidoptions_trgm`; that plain
+`DROP INDEX` waits for queries already running on `"IsOnWhatsapp"`, so on a busy
+server drop it yourself first, and the migration then does nothing:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS isonwhatsapp_jidoptions_trgm;
+```
+
+After moving from stock 2.3.7 to the fork, drop it the same way.
 
 **Vacuum `"Message"` more often.** Counting an account's messages is an
 index-only scan, which skips the table only for pages the visibility map marks
@@ -586,13 +606,14 @@ table recreated by an Evolution upgrade since. Check with
 `SELECT relallvisible::float / relpages FROM pg_class WHERE oid = '"Message"'::regclass`
 should then stay close to 1.
 
-The trigram index and these storage parameters live on Evolution's tables, as
+These storage parameters live on Evolution's tables, as
 `message_instance_ts_idx`, `message_instance_chat_ts_idx`,
-`message_lid_alt_idx` and `message_body_trgm` do. They survive restarts, but a
+`message_lid_alt_idx`, `message_body_trgm` and, on stock 2.3.7,
+`isonwhatsapp_jidoptions_trgm` do. They survive restarts, but a
 Prisma migration that recreates either table drops them without any warning.
-Re-check all six after
-bumping Evolution's image tag. Both trigram indexes use `pg_trgm`'s operator
-class, so dropping the schema it lives in with `CASCADE` drops both.
+Re-check them all after
+bumping Evolution's image tag. The trigram indexes use `pg_trgm`'s operator
+class, so dropping the schema it lives in with `CASCADE` drops them.
 
 Worth knowing before you go looking for a bug:
 
