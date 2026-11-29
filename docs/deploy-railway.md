@@ -79,6 +79,8 @@ DATABASE_SAVE_MESSAGE_UPDATE=true
 DATABASE_SAVE_DATA_CONTACTS=true
 DATABASE_SAVE_DATA_CHATS=true
 DATABASE_SAVE_DATA_HISTORIC=true
+DATABASE_SAVE_IS_ON_WHATSAPP=true
+DATABASE_SAVE_IS_ON_WHATSAPP_DAYS=7
 CACHE_REDIS_ENABLED=true
 CACHE_REDIS_URI=${{Redis.REDIS_URL}}/6
 CACHE_REDIS_PREFIX_KEY=evolution
@@ -116,6 +118,14 @@ that one covers the history WhatsApp hands over *once*, when a number is paired.
 Evolution checks it in the `messaging-history.set` handler and silently drops the
 whole payload if it is false — with no way to ask for the history again short of
 disconnecting and re-scanning the QR. See [Importing existing history](whatsapp.md#importing-existing-history).
+
+`DATABASE_SAVE_IS_ON_WHATSAPP` keeps Evolution's on-WhatsApp lookup cache
+(`"IsOnWhatsapp"`), which spares a WhatsApp query per send and links a LID to a
+phone number once seen. It is on even when unset, because the image ships its
+`.env.example` as `.env`; it is listed so the setting is visible. Rows not
+refreshed for `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS` are never read. The cache is
+server-wide (no column names the connection), so deleting a connection or an
+account leaves its rows; see [billing.md](billing.md#data-deletion-requests).
 
 **telegram-bridge** *(Telegram only)*
 

@@ -163,7 +163,7 @@ UPDATE app.organizations SET max_connections = NULL, max_tokens = NULL, max_memb
 
 ## Account events
 
-On the hosted deployment the web app also records account and organization changes in `app.hosted_events`. The cloud service reads them. Billing acts on membership changes (to bill seats) and on deleted organizations (to cancel what they were paying for). The CRM sync acts on signups, email and membership changes, plan changes, and deleted accounts. Product analytics (PostHog) will read the same rows later; tool-call telemetry and its reasons are never among them. The changes recorded:
+On the hosted deployment the web app also records account and organization changes in `app.hosted_events`. The cloud service reads them. Billing acts on membership changes (to bill seats) and on deleted organizations (to cancel what they were paying for). The CRM sync acts on signups, email and membership changes, plan changes, and deleted accounts. PostHog erasure acts on deleted accounts and organizations. Tool-call telemetry and its reasons are never among these rows. The changes recorded:
 - signups, email changes and account deletions;
 - organizations created and deleted;
 - members joining, leaving and changing role;
@@ -186,11 +186,12 @@ When someone asks for their data to be erased (GDPR Art. 17), ask them to delete
 - the account, its sessions, two-factor factors, connector tokens, token tool-call history, pending verifications and password resets;
 - when they were the organization's only member: the organization, its invitations and every connection. A WhatsApp connection is deleted on Evolution too, with its messages, chats and contacts; a Telegram connection's bridge session is deleted with its synced chats; an IMAP connection's synced headers go with it;
 - their Brevo contact (the CRM consumer deletes it within about 15 seconds of the `user.deleted` event);
+- their PostHog person, with its events, and the name on their organization's PostHog group when the organization went too (see [Erasure from PostHog](#erasure-from-posthog)). Only when `POSTHOG_PERSONAL_API_KEY` is set on the cloud service; otherwise delete the person in PostHog by hand, searching by the user id;
 - **personal data in `app.hosted_events`.** The rows stay, since every consumer keeps its place in them with a cursor, but in the same transaction as the deletion `user.signed_up` loses `email` and `name`, `user.email_changed` loses `from` and `to`, and, when the organization went too, `org.created` loses `name`.
 
 **Not done, by hand or not at all:**
 
-- **Evolution's `"IsOnWhatsapp"` cache.** Evolution keeps one table of every number any account on the server looked up, with no column naming the account. Nothing links its rows to the deleted connection, and the app only ever reads Evolution's database. Rows for numbers the account looked up cannot be told apart from other accounts' lookups. The account's own number can be removed by hand. Ask the requester for it (the connection, and the number Evolution recorded on it, are gone by now):
+- **Evolution's `"IsOnWhatsapp"` cache.** Evolution keeps one table of numbers seen by any account on the server: contacts (including every contact a history import brings in at pairing), message senders, group participants and number lookups. No column names the account, so nothing links a row to the deleted connection, and the app only ever reads Evolution's database. The contacts' numbers are those people's data, not the requester's, and cannot be traced back to the account, so they are not part of the request. What bounds them is age: Evolution reads only rows refreshed within `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS` (7), and deletes older ones once [evolution-api-reforged#99](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/99) ships (until then they stay). The requester's own number is theirs: remove it by hand if they give it to you (the connection, and the number Evolution recorded on it, are gone by now):
 
   ```sql
   SELECT "remoteJid", "jidOptions" FROM "IsOnWhatsapp"
@@ -199,7 +200,6 @@ When someone asks for their data to be erased (GDPR Art. 17), ask them to delete
   ```
 
   It is a cache: a later lookup of the number writes the row again.
-- **PostHog.** Their person (and the organization group, if it went) stays in PostHog. Delete the person in PostHog by hand: search by email or by the user id.
 - **Backups and logs.** Railway keeps daily Postgres backups for 6 days, and logs for as long as the plan's log retention. Neither can be edited; the data ages out of both.
 
 **Checking.** Nothing should come back from either query:
@@ -290,7 +290,32 @@ The web UI loads PostHog's browser library when `NUXT_PUBLIC_POSTHOG_KEY` is set
 - **Follows the organization's Telemetry switch** (Organization page). Free requires it, so Free users are always captured. On Pro it is the admin's choice, off by default: when a member of a Pro organization with Telemetry off signs in, the browser sends one `telemetry_opted_out` event under their user id (no email), sets `telemetry_opted_out` on their PostHog person, and then stops sending anything. Turning the switch back on resumes capture in that browser.
 - **Identified by user id**, with email and name as person properties, once signed in and only where the organization records telemetry. The organization is a PostHog group (`organization`, with its name and plan).
 - **Product events**, besides pageviews and autocapture: `connection_created` (kind, whether on the user's own server, WhatsApp full-history choice), `connection_deleted` (kind), `token_created` (kind, expiry, tool/chat/table scope as switches and a tool count, whether issued to another member) and `token_revoked` — each with the connection id, sent from the browser once the server has answered. Never labels, chat/folder/table names, hosts or token secrets. Don't bill from them.
+- **Erased when the account is deleted**, by the cloud service (below).
 - **What is never sent.** Autocapture masks all element text and attributes, so a click on a message, chat, contact or form field sends no content. Session replay, surveys, heatmaps and exception capture are off. URLs lose their query and hash (verification and password-reset links carry tokens there), and invitation links are sent as `/invite/:code`.
+
+### Erasure from PostHog
+
+The cloud service removes a deleted account from PostHog. Its `analytics-erasure` consumer reads the outbox, with its own cursor:
+
+- `user.deleted`: deletes the person whose distinct id is the user id (`POST /api/projects/:id/persons/bulk_delete/`), with their events and recordings. PostHog removes the person within minutes and the events in a later background run.
+- `org.deleted`: unsets `name` on the organization's `organization` group. PostHog has no API that deletes a group; what is left is the organization id and its plan.
+
+Nothing it sends holds an email address. A person PostHog never saw (deleted before PostHog was added, or a browser that blocked it) counts as done.
+
+Setup on the cloud service:
+
+1. In PostHog (project settings → Personal API keys), create a key scoped to the Automata project with **Person: write** and **Group: write** (which includes read).
+2. Set:
+
+   ```bash
+   POSTHOG_PERSONAL_API_KEY=phx_…
+   POSTHOG_PROJECT_ID=726903
+   # POSTHOG_API_URL=https://us.posthog.com   (default; never the r.getautomata.app proxy, which only forwards events)
+   ```
+
+`POSTHOG_PERSONAL_API_KEY` turns it on. Without it nothing is erased, the startup log says so, and `POSTHOG_PROJECT_ID` / `POSTHOG_API_URL` are ignored (and named). With the key set, the project id is required. `/health` reports `analyticsErasure: configured | unconfigured`.
+
+The cursor starts at the oldest event, so the first run also erases every account deleted before this existed. No answer, a 5xx, a rate limit, a refused key or a wrong project (404) stops the cursor just before that event and retries; the log names the variable to check. A deletion PostHog reports as incomplete is retried too. Anything else PostHog refuses is logged with the user or organization id, for someone to delete by hand, and passed over, so one bad event does not hold up every later deletion.
 
 ## CRM (Brevo)
 
