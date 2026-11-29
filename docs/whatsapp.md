@@ -2,7 +2,7 @@
 
 ## Which Evolution
 
-The deployment's own Evolution server runs **`evolution-api-reforged` 3.4.0**,
+The deployment's own Evolution server runs **`evolution-api-reforged` 3.4.1**,
 our fork of Evolution API
 ([repo](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged),
 formerly `ju-li/evolution-api-v2`). Every file that names it pins its digest:
@@ -134,6 +134,12 @@ What the fork changes, and why we run it:
   that only held a placeholder. An address-book name still wins over a push
   name. Accounts paired earlier get history push names only after re-pairing;
   live messages fill names in from now on.
+- **Two unused indexes dropped** (3.4.1). Its migration runs
+  `DROP INDEX IF EXISTS` on `isonwhatsapp_jidoptions_trgm` (see below; the fork
+  never used it) and `message_lid_chat_idx` (superseded by
+  `message_lid_alt_idx`, which this app uses and which stays). A plain drop
+  briefly locks `"Message"`; on a busy server run
+  `DROP INDEX CONCURRENTLY IF EXISTS` for both first.
 - **The on-WhatsApp cache expires** (3.4.0,
   [#99](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/99)).
   With `DATABASE_SAVE_IS_ON_WHATSAPP` on, an hourly purge (and one at startup)
