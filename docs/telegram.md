@@ -227,6 +227,35 @@ bridge without a restart. The log says
 `connected again` once it is back. Failed attempts back off from 30 seconds,
 doubling to a 10-minute cap.
 
+## More than one bridge
+
+For a deployment that has outgrown one bridge's database. The hosted service
+does this; a self-hosted install with one bridge never needs to.
+
+Run a second bridge exactly like the first, with **its own database** and its
+own `TELEGRAM_BRIDGE_ADMIN_KEY` and `TELEGRAM_SESSION_ENCRYPTION_KEY` (the
+Telegram API id and hash can be the same). Deploy both from the same release.
+Then list it on the app in `NUXT_TELEGRAM_EXTRA_BRIDGES`:
+
+```
+NUXT_TELEGRAM_EXTRA_BRIDGES=[{"name":"tg2","url":"http://telegram-2:8095","adminKey":"…","databaseUrl":"postgresql://…","newSessions":true}]
+```
+
+- `name`: short id (`a-z`, `0-9`, `-`) for logs; `default` is `NUXT_TELEGRAM_URL`.
+- `url`, `adminKey`, `databaseUrl`: as `NUXT_TELEGRAM_URL`,
+  `NUXT_TELEGRAM_ADMIN_KEY` and `NUXT_TELEGRAM_DATABASE_URL` are for the first.
+- `newSessions: true` on at most one entry sends **new** connections there;
+  without it they keep going to `NUXT_TELEGRAM_URL`. A connection stays on the
+  bridge it was created on.
+
+The app logs `[telegram] deployment bridges: …` at boot (hosts only). A
+malformed value refuses to start rather than dropping an entry: connections on
+a bridge the app no longer knows would be treated as someone else's bridge and
+stop working. For the same reason, **never remove an entry that connections
+still point at**, and don't change a bridge's address — each connection stores
+the URL it was created on. To stop using a bridge for new connections, drop its
+`newSessions`.
+
 ## Bring your own bridge
 
 **Self-hosted only**, like a bring-your-own Evolution server: the hosted

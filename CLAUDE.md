@@ -56,6 +56,7 @@ pnpm test:pg-guard    # SQL guard's reaching-builtin gate (node --test)
 pnpm test:rate-limit  # MCP rate limit: body counting + bucket arithmetic (node --test)
 pnpm test:analytics   # PostHog privacy options + URL scrubbing (node --test)
 pnpm test:throttle    # sign-in/code throttles can't be flushed (node --test)
+pnpm test:telegram-bridges  # which Telegram bridges are the deployment's (node --test)
 pnpm build            # production build -> apps/web/.output/
 pnpm listings:check   # directory listings agree with package.json version + tool names
 pnpm release:version X.Y.Z   # write version into package.json + every listing
@@ -64,7 +65,7 @@ pnpm cloud:crm-backfill      # one-off Brevo upsert of every user (hosted)
 pnpm services:down / :logs / :ps
 ```
 
-Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options and the attempt log, nothing else) only automated checks.
+Nuxt deliberately **not** in compose (HMR); no `predev` hook — bring services up yourself. No lint config, **no test framework**; `pnpm typecheck` + `pnpm bridge:typecheck` + `pnpm cloud:typecheck` + `pnpm test:emails` + `pnpm test:media` + `pnpm test:pg-guard` + `pnpm test:rate-limit` + `pnpm test:analytics` + `pnpm test:throttle` + `pnpm test:telegram-bridges` (Node's built-in runner over the email templates, the base64 decoder, the SQL guard's builtin gate, the rate limit's arithmetic, the analytics privacy options, the attempt log and the bridge list, nothing else) only automated checks.
 
 ## Environment
 
@@ -97,7 +98,7 @@ apps/web/                    Nuxt 4 app. srcDir = app/. Own Dockerfile (context 
                              mentions, redact, net-guard, keyed-resource,
                              db-rows, sql-engine, pg-pool, pg-guard,
                              pg-run, pg-catalog, chats, alerts, mailer,
-                             mcp-kind-tool, mcp-clients, mcp-rate-limit, token-bucket, redis, tool-calls, telegram, telegram-db,
+                             mcp-kind-tool, mcp-clients, mcp-rate-limit, token-bucket, redis, tool-calls, telegram, telegram-bridges, telegram-db,
                              telegram-instances, imap-client, imap-sync, imap-db, unpaired-reaper, lid-guard,
                              email-verification, password-reset,
                              mail-format, whatsapp-groups, whatsapp-identity, mfa, totp,
@@ -728,6 +729,8 @@ Node runs `src/*.ts` directly (type stripping, Node ≥ 22.18), no build step, `
 Same split as WhatsApp — `telegram.ts` talks to bridge over HTTP, `telegram-db.ts` reads bridge's DB — same rules, restated only where different.
 
 **Credentials.** `telegram` row reuses `base_url` (bridge), `api_key` (bridge's per-session key), `instance_id` (bridge session id), `admin_key` (bring-your-own bridge's global key). `telegramCredentialsForInstance()` picks first three only — `admin_key` not in its type, no fallback to `NUXT_TELEGRAM_ADMIN_KEY`. URL not `NUXT_TELEGRAM_URL` = user-supplied, host-guarded every request. `onDeploymentBridge()` = one test for "our bridge".
+
+**Deployment may have several bridges (hosted only).** `NUXT_TELEGRAM_EXTRA_BRIDGES` = JSON array `{ name, url, adminKey, databaseUrl, newSessions? }`, each its own bridge + own DB; unset = `NUXT_TELEGRAM_URL` alone, self-host unchanged. Rules in `telegram-bridges.ts` (no imports, `pnpm test:telegram-bridges`); `deploymentTelegramBridges()` / `deploymentBridgeOf()` in `telegram.ts` feed them config. Rules easy to undo: **row → bridge by its stored `base_url`** (origin match), never by config order — every extra bridge is "ours" like the primary: unguarded, its **own** admin key only (never another of ours), its **own** DB (`telegramDbUrlFor`, pool `tg:default` primary / `tg:default:<name>` extras — one key per DB, else the pool cache reads alternating URLs as rotation), net-guard own backend, `historyLimited()` applies. **Malformed = refuse to start** (`plugins/telegram-db-check.ts`): a skipped entry turns its connections into guarded BYO = broken + outage mail to every user on it. Nuxt `destr`-parses a JSON `NUXT_*` value, so a valid list arrives as an array — read back to text, one parser. New connections → the one entry with `newSessions`, else primary; existing stay. **Never remove an entry rows point at, never change a bridge's address**; stop new ones by dropping `newSessions`. Errors/logs name entry + field, never key or DSN. Bridge code knows nothing of it: each bridge still owns one DB.
 
 **Where chats read.** `telegramDbUrlFor()` = precedence rule, as `messageDbUrlFor()` for Evolution: row's hidden `telegram_db_url` (guarded), else `NUXT_TELEGRAM_DATABASE_URL` for connection on our bridge (unguarded — own infra), else 501. Every query carries `session_id = instance_id`. Chat scope = `chat_id = ANY(...)` in SQL for listing and searching, assertion before reading one chat.
 
