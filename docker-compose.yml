@@ -118,7 +118,7 @@ services:
       retries: 10
 
   evolution:
-    image: ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.3.3@sha256:77481ced8c62488b1f150a9630b392baf3ed6d2586635cab30ec542bc1d7f330
+    image: ghcr.io/operational-intelligence-inc/evolution-api-reforged:3.4.0@sha256:33cb361a8994eb86c27a06d9f7136c75aca7058e1ffb141241a8e5adaff42c69
     profiles: [whatsapp]
     restart: unless-stopped
     depends_on:
@@ -151,8 +151,8 @@ services:
       DATABASE_SAVE_DATA_HISTORIC: 'true'
       # The on-WhatsApp lookup cache ("IsOnWhatsapp"). Set explicitly: the image
       # ships .env.example as .env, which turns it on, so leaving it out still
-      # means on. Rows older than _DAYS are never read (and, from the fork's
-      # retention purge on, deleted).
+      # means on. Rows older than _DAYS are never read, and are deleted hourly
+      # (fork 3.4.0+).
       DATABASE_SAVE_IS_ON_WHATSAPP: 'true'
       DATABASE_SAVE_IS_ON_WHATSAPP_DAYS: '7'
 
