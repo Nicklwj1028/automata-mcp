@@ -2,7 +2,7 @@
 
 ## Which Evolution
 
-The deployment's own Evolution server runs **`evolution-api-reforged` 3.3.3**,
+The deployment's own Evolution server runs **`evolution-api-reforged` 3.4.0**,
 our fork of Evolution API
 ([repo](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged),
 formerly `ju-li/evolution-api-v2`). Every file that names it pins its digest:
@@ -126,6 +126,22 @@ What the fork changes, and why we run it:
   Photos and videos sent several at a time sit inside an
   `associatedChildMessage` wrapper, which the media route now unwraps, in any
   nesting order. Edited messages are still not unwrapped.
+- **Contacts get their WhatsApp push names** (3.3.4,
+  [#95](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/95)).
+  A `"Contact"` row used to keep the first name written to it, often bare
+  digits, so group members who aren't saved contacts showed no name. Live
+  messages now store the sender's push name, and a history import renames rows
+  that only held a placeholder. An address-book name still wins over a push
+  name. Accounts paired earlier get history push names only after re-pairing;
+  live messages fill names in from now on.
+- **The on-WhatsApp cache expires** (3.4.0,
+  [#99](https://github.com/Operational-Intelligence-Inc/evolution-api-reforged/issues/99)).
+  With `DATABASE_SAVE_IS_ON_WHATSAPP` on, an hourly purge (and one at startup)
+  deletes `"IsOnWhatsapp"` rows not refreshed for
+  `DATABASE_SAVE_IS_ON_WHATSAPP_DAYS`, which lookups already ignored; a number
+  seen again is refreshed at most once a day, so numbers in use stay cached.
+  Its migration adds `IsOnWhatsapp_updatedAt_idx` (a plain `CREATE INDEX`:
+  writes to that table wait for it at the first boot).
 
 ### Moving from stock Evolution 2.3.7
 
