@@ -86,7 +86,7 @@ directory listings repeat it — `server.json` (official MCP Registry),
 | [LobeHub Marketplace](https://lobehub.com/mcp) (`ju-li-automata-mcp`) | `lhm.plugin.json` | by hand, step 6 above |
 | [Docker MCP Catalog](https://hub.docker.com/mcp) | `servers/automata/` in `docker/mcp-registry` | a PR there; carries no version |
 | [cursor.directory](https://cursor.directory) | `mcp.json`, `.cursor-plugin/plugin.json` | read from this repository; version set by `release:version` |
-| [Glama](https://glama.ai/mcp/servers/ju-li/automata-mcp) | `lhm.plugin.json`, through `.github/scripts/glama-catalogue.mjs` | Glama's own builds of this repository |
+| [Glama](https://glama.ai/mcp/servers/ju-li/automata-mcp) | `lhm.plugin.json`, through `.github/scripts/glama-catalogue.mjs`; `glama.json` names the maintainers | Glama's own builds of this repository |
 
 **When a tool is added, renamed or removed,** the release check fails until
 `lhm.plugin.json` lists it. Deploy first, then regenerate from the live server
