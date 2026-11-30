@@ -28,6 +28,14 @@ import { PRIMARY_TELEGRAM_BRIDGE } from './telegram-bridges'
  */
 
 const STATEMENT_TIMEOUT_MS = 10_000
+/**
+ * How many of a chat window's newest rows its counts read (`chatWindowCounts`).
+ * Below `MATCH_COUNT_CAP` on purpose: deleted and service status live in the
+ * table, not the index, so each row is a table read — ~0.27 ms cold on
+ * production (2.7 s for 10,001 rows of a large chat, against the 3 s count
+ * timeout), under 0.03 ms warm.
+ */
+const CHAT_COUNT_CAP = 5_000
 const CHAT_ID = /^-?\d{1,20}$/
 
 export type TelegramChatType = 'private' | 'bot' | 'group' | 'supergroup' | 'channel'
@@ -652,24 +660,34 @@ interface MessageDbRow {
  *
  * Deleted and service messages are excluded **in SQL** unless asked for, so the
  * page boundaries, `hasMore` and `total` all describe the same set; how many of
- * each the window holds is counted separately over the whole window and
- * reported, because a page that quietly loses a class of message reads as a
- * complete one.
+ * each the window holds is counted and reported, because a page that quietly
+ * loses a class of message reads as a complete one.
+ *
+ * Counts cost at most `CHAT_COUNT_CAP` rows and `MATCH_COUNT_TIMEOUT_MS`, and
+ * never fail the page (`chatWindowCounts`): exact for a window up to the cap,
+ * lower bounds past it (`totalAtLeast`, `excluded.atLeast`), absent when the
+ * count timed out. The last page's `total` is exact either way.
  */
 export async function listTelegramMessagesPage(
   instance: AppInstance,
   options: TelegramPageOptions,
-): Promise<{ messages: TelegramMessage[], hasMore: boolean, total?: number, excluded: { deleted: number, service: number } }> {
+): Promise<{
+  messages: TelegramMessage[]
+  hasMore: boolean
+  total?: number
+  totalAtLeast?: true
+  excluded?: { deleted: number, service: number, atLeast?: true }
+}> {
   assertTelegramChatId(options.chatId)
   const { query } = await telegramDbFor(instance)
   const sessionId = sessionIdOf(instance)
   const since = parseDateBound(options.since, 'since')
   const until = parseDateBound(options.until, 'until')
 
-  // Everything that bounds the set, shared by the page and the excluded counts
-  // so the two describe the same window — the scope predicates included, because
-  // a count taken over a wider set than the page is a number about someone
-  // else's messages.
+  // Everything that bounds the set, shared by the page and the counts so the
+  // two describe the same window — the scope predicates included, because a
+  // count taken over a wider set than the page is a number about someone else's
+  // messages.
   const window = (sql: Sql) => sql`
     AND m.chat_id = ${options.chatId}
     ${options.allowedChatIds ? sql`AND m.chat_id = ANY(${options.allowedChatIds}::bigint[])` : sql``}
@@ -677,48 +695,95 @@ export async function listTelegramMessagesPage(
     ${until ? sql`AND m.date <= ${until}` : sql``}
     ${options.topicId === undefined ? sql`` : sql`AND m.topic_id = ${options.topicId}`}`
 
-  const [rows, counts] = await Promise.all([
-    guarded('read messages', () => query(sql => sql<Array<MessageDbRow & { total: string }>>`
-      SELECT m.chat_id::text AS chat_id, c.title AS chat_title,
-             m.message_id::text AS message_id, m.sender_id::text AS sender_id, m.from_me, m.date, m.edit_date,
-             m.text, m.media_type, m.reply_to_id::text AS reply_to_id, m.topic_id::text AS topic_id,
-             m.fwd_from, m.service_action, m.grouped_id::text AS grouped_id, m.deleted_at,
-             u.first_name, u.last_name, u.username AS user_username, sc.title AS sender_chat_title,
-             COUNT(*) OVER () AS total
-      FROM telegram.messages m
-      LEFT JOIN telegram.chats c ON c.session_id = m.session_id AND c.chat_id = m.chat_id
-      LEFT JOIN telegram.users u ON u.session_id = m.session_id AND u.user_id = m.sender_id
-      LEFT JOIN telegram.chats sc ON sc.session_id = m.session_id AND sc.chat_id = m.sender_id AND m.sender_id < 0
-      WHERE m.session_id = ${sessionId}
-        ${window(sql)}
-        ${options.includeDeleted ? sql`` : sql`AND m.deleted_at IS NULL`}
-        ${options.includeService ? sql`` : sql`AND m.service_action IS NULL`}
-      -- The tiebreaker puts a row sharing a timestamp on exactly one page.
-      ORDER BY m.date DESC, m.message_id DESC
-      LIMIT ${options.limit + 1} OFFSET ${(options.page - 1) * options.limit}`)),
-    options.includeDeleted && options.includeService
-      ? Promise.resolve([{ deleted: '0', service: '0' }])
-      : guarded('count excluded messages', () => query(sql => sql<Array<{ deleted: string, service: string }>>`
-          SELECT count(*) FILTER (WHERE m.deleted_at IS NOT NULL) AS deleted,
-                 count(*) FILTER (WHERE m.deleted_at IS NULL AND m.service_action IS NOT NULL) AS service
-          FROM telegram.messages m
-          WHERE m.session_id = ${sessionId}
-            ${window(sql)}`)),
-  ])
+  // The page alone: `messages_page` in order, stopped by the LIMIT. No count
+  // rides on it — `COUNT(*) OVER ()` made Postgres read every row of the window
+  // before returning any, and a 300k-message chat ran the whole page past the
+  // statement timeout (production, Nov 2026).
+  const skip = (options.page - 1) * options.limit
+  const rows = await guarded('read messages', () => query(sql => sql<MessageDbRow[]>`
+    SELECT m.chat_id::text AS chat_id, c.title AS chat_title,
+           m.message_id::text AS message_id, m.sender_id::text AS sender_id, m.from_me, m.date, m.edit_date,
+           m.text, m.media_type, m.reply_to_id::text AS reply_to_id, m.topic_id::text AS topic_id,
+           m.fwd_from, m.service_action, m.grouped_id::text AS grouped_id, m.deleted_at,
+           u.first_name, u.last_name, u.username AS user_username, sc.title AS sender_chat_title
+    FROM telegram.messages m
+    LEFT JOIN telegram.chats c ON c.session_id = m.session_id AND c.chat_id = m.chat_id
+    LEFT JOIN telegram.users u ON u.session_id = m.session_id AND u.user_id = m.sender_id
+    LEFT JOIN telegram.chats sc ON sc.session_id = m.session_id AND sc.chat_id = m.sender_id AND m.sender_id < 0
+    WHERE m.session_id = ${sessionId}
+      ${window(sql)}
+      ${options.includeDeleted ? sql`` : sql`AND m.deleted_at IS NULL`}
+      ${options.includeService ? sql`` : sql`AND m.service_action IS NULL`}
+    -- The tiebreaker puts a row sharing a timestamp on exactly one page.
+    ORDER BY m.date DESC, m.message_id DESC
+    LIMIT ${options.limit + 1} OFFSET ${skip}`))
+  const hasMore = rows.length > options.limit
+  const page = rows.slice(0, options.limit)
 
-  const total = Number(rows[0]?.total)
-  const count = counts[0]
+  const counts = await chatWindowCounts(query, instance, sql => sql`
+    SELECT count(*)::int AS scanned,
+           count(*) FILTER (WHERE ${options.includeDeleted ? sql`TRUE` : sql`w.deleted_at IS NULL`}
+                              AND ${options.includeService ? sql`TRUE` : sql`w.service_action IS NULL`})::int AS matching,
+           count(*) FILTER (WHERE w.deleted_at IS NOT NULL)::int AS deleted,
+           count(*) FILTER (WHERE w.deleted_at IS NULL AND w.service_action IS NOT NULL)::int AS service
+    FROM (
+      SELECT m.deleted_at, m.service_action FROM telegram.messages m
+      WHERE m.session_id = ${sessionId} ${window(sql)}
+      -- Ordered, so the LIMIT stops a messages_page scan. Unordered, Postgres
+      -- took a bitmap of every row of the chat first (4.2 s cold).
+      ORDER BY m.date DESC, m.message_id DESC
+      LIMIT ${CHAT_COUNT_CAP + 1}) w`)
+  const wholeWindow = counts !== undefined && counts.scanned <= CHAT_COUNT_CAP
+
+  // The last page knows its total for free; a page past the end carries none —
+  // "not measured" and "none" are different answers. Before the last page the
+  // count gives it: exact when it read the whole window, a lower bound when it
+  // stopped at the cap.
+  const total = !hasMore
+    ? (page.length > 0 || options.page === 1 ? skip + page.length : undefined)
+    : counts === undefined
+      ? undefined
+      : wholeWindow ? counts.matching : Math.max(counts.matching, skip + page.length + 1)
 
   return {
-    messages: rows.slice(0, options.limit).map(toMessage),
-    hasMore: rows.length > options.limit,
-    // Rides on the returned rows, so a page past the end carries no count rather
-    // than a zero — "not measured" and "none" are different answers.
-    total: Number.isFinite(total) ? total : undefined,
-    excluded: {
-      deleted: options.includeDeleted ? 0 : Number(count?.deleted ?? 0),
-      service: options.includeService ? 0 : Number(count?.service ?? 0),
-    },
+    messages: page.map(toMessage),
+    hasMore,
+    ...(total !== undefined && { total }),
+    ...(hasMore && counts !== undefined && !wholeWindow && { totalAtLeast: true as const }),
+    ...(counts !== undefined && {
+      excluded: {
+        deleted: options.includeDeleted ? 0 : counts.deleted,
+        service: options.includeService ? 0 : counts.service,
+        ...(!wholeWindow && { atLeast: true as const }),
+      },
+    }),
+  }
+}
+
+/**
+ * How many rows of a chat window there are, and of which kinds, read from at
+ * most its newest `CHAT_COUNT_CAP + 1` rows: `scanned` past the cap means every
+ * other number is a lower bound. In its own read-only transaction under
+ * `MATCH_COUNT_TIMEOUT_MS`, after the page, so a slow count is "not measured"
+ * (undefined, logged) rather than a failed read. Deleted and service rows are
+ * counted among the same rows, never by a scan of their own: no index finds
+ * them, so counting all of a window's deleted rows means reading the window.
+ */
+async function chatWindowCounts(
+  query: SharedPool['query'],
+  instance: AppInstance,
+  build: (sql: Sql) => PendingQuery<Row[]>,
+): Promise<{ scanned: number, matching: number, deleted: number, service: number } | undefined> {
+  try {
+    const [row] = await query(sql => sql.begin('read only', async (tx) => {
+      await tx`SELECT set_config('statement_timeout', ${String(MATCH_COUNT_TIMEOUT_MS)}, true)`
+      return await tx<Array<{ scanned: number, matching: number, deleted: number, service: number }>>`${build(sql)}`
+    }))
+    return row
+  }
+  catch (error) {
+    console.error(`[telegram-db] chat message count for connection ${instance.id} skipped: ${(error as Error).message}`)
+    return undefined
   }
 }
 
@@ -735,11 +800,10 @@ export interface TelegramAccountPageOptions {
  * One page of **every** synced chat — the dashboard's message table — built so
  * its cost is the page, not the session.
  *
- * The chat read (`listTelegramMessagesPage`) counts its whole window twice
- * (`COUNT(*) OVER ()`, then deleted and service messages); across a session that
- * is millions of rows, and with no index leading on `(session_id, date)` the
- * page itself was a sequential scan of the whole table, every tenant's rows,
- * sorted — production timed out at 10 s. Here:
+ * Counting the whole window, as the chat read once did (`COUNT(*) OVER ()`),
+ * is millions of rows across a session, and with no index leading on
+ * `(session_id, date)` the page itself was a sequential scan of the whole
+ * table, every tenant's rows, sorted — production timed out at 10 s. Here:
  *
  * - **Ordered off `messages_session_date`** (bridge migration `0007`,
  *   `(session_id, date DESC, message_id DESC) WHERE deleted_at IS NULL`), so the

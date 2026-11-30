@@ -166,7 +166,9 @@ Limits and options worth knowing:
 - `read-telegram-messages` leaves deleted and service messages (joins, pins,
   title changes) out unless called with `includeDeleted: true` or
   `includeService: true`, and counts what it left out as `deletedExcluded` and
-  `serviceMessagesExcluded`. A group later upgraded to a supergroup names the
+  `serviceMessagesExcluded`. Its counts stop at 5,000 messages: past that,
+  `totalMatching` is a lower bound marked `totalAtLeast` (and the excluded
+  counts `excludedAtLeast`). A group later upgraded to a supergroup names the
   new chat in `migratedTo`.
 - `read-email` fetches at most 2 MiB of a body from the mail server; anything
   past that is cut before `maxChars` applies.
