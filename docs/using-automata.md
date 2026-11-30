@@ -156,6 +156,11 @@ Limits and options worth knowing:
   two characters, as does the `text` of `search-emails`. Both message searches
   return up to 100 matches (default 20), and take at most 10 words of at most
   100 characters each (500 characters in all).
+- `search-telegram-messages` matches whole words, or the start of a word for
+  search words of 4+ letters ("invoic" finds "invoices"), never the middle of
+  one. Chinese, Japanese, Korean and Thai match anywhere in the text, with at
+  least 2 characters in a row; a single such character on its own is refused.
+  The same rules apply to the Telegram Messages table's search box.
 - `run-query` holds at most 8 MiB of results; a larger answer is refused (413)
   rather than cut, so select narrower columns or fewer rows.
 - `read-telegram-messages` leaves deleted and service messages (joins, pins,

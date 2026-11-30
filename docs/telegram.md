@@ -110,6 +110,58 @@ reads about 8 MB/s. A vacuum you start by hand is not throttled by it
 (`VACUUM` uses `vacuum_cost_delay`, which is 0 by default), so run that one at a
 quiet hour.
 
+### Search index
+
+Migration `0010` adds full-text search over message text: the `btree_gin`
+extension, three functions (`telegram.search_segment`, `telegram.search_vector`,
+`telegram.search_query`) and the index `messages_text_fts`. Message search moves
+to it from the older trigram index, which a later migration drops. On a copy of a
+45-million-message table it was 3.5 GB against 7.6 GB for the trigram index, and
+searches were as fast or faster.
+
+The migration builds the index only while `telegram.messages` is under 256 MB.
+On a larger table it would hold a write lock for the whole build (about 20
+minutes per 45 million messages on an idle server, longer under load) and a
+platform health check could restart the bridge mid-build, so it skips it: the
+bridge logs a warning at every start until the index exists, and search keeps
+using the trigram index meanwhile. Build it by hand, at a quiet hour, from a
+`psql` session (not through a pool with a statement timeout):
+
+```sql
+SET statement_timeout = 0;
+SET maintenance_work_mem = '2GB';   -- no more than the server's memory allows
+SET client_min_messages = warning;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_text_fts ON telegram.messages
+  USING gin (session_id, telegram.search_vector(text)) WHERE text IS NOT NULL;
+```
+
+The functions have to exist first. Deploy the release with migration `0010` and
+build after it, or — to build before deploying — run that migration file's
+`CREATE EXTENSION` and three `CREATE OR REPLACE FUNCTION` statements yourself
+first, **copied exactly**: the index stores what `search_vector` returned when it
+was built, and a function that differs from the release's makes searches miss
+messages without any error.
+
+Have free disk for the index, its temporary files and the WAL it writes — about
+12 GB for 45 million messages. The build reads the table twice and slows the
+bridge's writes while it runs; if writes keep failing, cancel it. A build that
+fails or is cancelled leaves an invalid index under the same name, which still
+costs every write: drop it and build again.
+
+```sql
+DROP INDEX CONCURRENTLY telegram.messages_text_fts;
+```
+
+`SELECT indisvalid FROM pg_index WHERE indexrelid = 'telegram.messages_text_fts'::regclass`
+is `true` once it is ready; the app starts using it within ten minutes, on each
+bridge's database separately.
+
+How search matches, once the index is used: a search word matches whole words,
+or the start of a word when it has 4 or more letters (`invoic` finds
+`invoices`), never the middle of one. Chinese, Japanese, Korean and Thai text is
+indexed as overlapping pairs of characters, so those match anywhere, with at
+least 2 characters in a row; a single such character on its own is refused.
+
 ## What syncs
 
 Private chats, bots, groups, supergroups (including forum topics) and channels —
