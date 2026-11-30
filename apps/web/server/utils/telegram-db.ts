@@ -155,7 +155,13 @@ async function telegramDbFor(instance: AppInstance): Promise<SharedPool> {
   const sql = await keyedPool(
     resolved.pool,
     resolved.url,
-    { guard: resolved.guard, max: 3, statementTimeoutMs: STATEMENT_TIMEOUT_MS, readOnly: true },
+    // JIT off, as on the Evolution pool: every full-text search plan costs past
+    // the JIT threshold (the search functions' COST), and compiling it each time
+    // buys nothing for queries that read a few thousand rows. No parallel
+    // workers: a search's second step was planned parallel and started its
+    // workers even when it never ran, and a parallel bitmap scan's shared memory
+    // ran out on production (see `KeyedPoolOptions.parallel`).
+    { guard: resolved.guard, max: 3, statementTimeoutMs: STATEMENT_TIMEOUT_MS, readOnly: true, jit: false, parallel: false },
   )
   // Shared by every connection on the same one of our bridges: one statement in
   // flight per connection, as `evolutionDbFor` (GHSA-fpmx-gmx5-84vc).
@@ -230,31 +236,33 @@ function telegramSearchPlan(terms: readonly string[], field: string): Array<{ te
   })
 }
 
+type TelegramSearchPlan = ReadonlyArray<{ term: string, kind: Exclude<TelegramTermKind, 'refuse'> }>
+
 /**
- * `AND` clauses requiring every planned term in `text` — the full-text
- * counterpart of `textMatchesAll`. `text` is the message text column of whichever
- * alias the caller reads from; the index serves `telegram.search_vector(text)`
- * only when the query spells it exactly so, beside the index's own
- * `text IS NOT NULL`.
+ * A planned search split in two: `index`, the clauses `messages_text_fts` serves
+ * (`telegram.search_vector(text) @@ …`, beside the index's own
+ * `text IS NOT NULL`), and `rest`, the `ILIKE` checks no index serves (a lone CJK
+ * character's recheck, terms with no letters or digits). `text` is the message
+ * text column of whichever alias the caller reads from; the index serves the
+ * expression only when the query spells it exactly so.
  */
-function fullTextMatchesAll(
+function fullTextClauses(
   sql: Sql,
   text: PendingQuery<Row[]>,
-  plan: ReadonlyArray<{ term: string, kind: Exclude<TelegramTermKind, 'refuse'> }>,
-): PendingQuery<Row[]> {
+  plan: TelegramSearchPlan,
+): { index: PendingQuery<Row[]>, rest: PendingQuery<Row[]>, indexed: boolean, rechecked: boolean } {
   const like = (term: string) => `%${escapeLike(term)}%`
-  const indexed = (term: string) =>
-    sql`AND ${text} IS NOT NULL AND telegram.search_vector(${text}) @@ telegram.search_query(${term})`
-
-  const clauses: Array<PendingQuery<Row[]>> = []
+  const index: Array<PendingQuery<Row[]>> = []
+  const rest: Array<PendingQuery<Row[]>> = []
   const filtered: string[] = []
   for (const { term, kind } of plan) {
     switch (kind) {
       case 'index':
-        clauses.push(indexed(term))
+        index.push(sql`AND telegram.search_vector(${text}) @@ telegram.search_query(${term})`)
         break
       case 'index-recheck':
-        clauses.push(sql`${indexed(term)} AND ${text} ILIKE ${like(term)}`)
+        index.push(sql`AND telegram.search_vector(${text}) @@ telegram.search_query(${term})`)
+        rest.push(sql`AND ${text} ILIKE ${like(term)}`)
         break
       case 'filter':
         filtered.push(term)
@@ -263,20 +271,45 @@ function fullTextMatchesAll(
         assertNever(kind, 'search term kind')
     }
   }
-  if (filtered.length) clauses.push(sql`AND ${text} ILIKE ALL (${filtered.map(like)}::text[])`)
-  return clauses.reduce((all, clause) => sql`${all} ${clause}`, sql``)
+  if (filtered.length) rest.push(sql`AND ${text} ILIKE ALL (${filtered.map(like)}::text[])`)
+  const all = (clauses: Array<PendingQuery<Row[]>>) => clauses.reduce((joined, clause) => sql`${joined} ${clause}`, sql``)
+  return {
+    index: index.length ? sql`AND ${text} IS NOT NULL ${all(index)}` : sql``,
+    rest: all(rest),
+    indexed: index.length > 0,
+    rechecked: rest.length > 0,
+  }
+}
+
+/** `AND` clauses requiring every planned term in `text` — the full-text counterpart of `textMatchesAll`. */
+function fullTextMatchesAll(sql: Sql, text: PendingQuery<Row[]>, plan: TelegramSearchPlan): PendingQuery<Row[]> {
+  const { index, rest } = fullTextClauses(sql, text, plan)
+  return sql`${index} ${rest}`
 }
 
 /**
  * The `hits` CTE of a full-text search: `(chat_id, message_id, date)` of the
- * matches a page can need, in two steps so no plan depends on an estimate.
+ * matches a page can need, in two steps, each written so that only one plan
+ * makes sense for it — no step depends on the planner's row estimates.
  *
- * 1. `recent`: the first `TELEGRAM_SEARCH_WINDOW` messages passing `where`, in
- *    the page's order, tested one by one. A common word fills the page here.
- * 2. `older`: only when `recent` came up short, every match through the index —
- *    a whole-account walk is the costliest way to collect all matches, so the
- *    planner takes the index. Gated by a one-time filter, so it never runs when
- *    step 1 sufficed.
+ * 1. `recent`: the newest (or oldest) `TELEGRAM_SEARCH_WINDOW` messages under
+ *    `window` alone, then every other filter and term on those rows. A common
+ *    word fills the page here. `window` holds only what an ordered index answers
+ *    — the session, one chat by `=`, a date range — so the inner `LIMIT` stops an
+ *    ordered scan of `messages_session_date` or `messages_page` at the window. A
+ *    chat list (`chat_id = ANY`) stays out of it: no index returns several chats
+ *    in date order, and Postgres then read and sorted every row of the chats
+ *    (303k rows, 5 s on production).
+ * 2. `older`: only when `recent` came up short. The matches are collected by the
+ *    session and the full-text clauses alone, in a `MATERIALIZED` step no other
+ *    filter can enter, so `messages_text_fts` is the only way to them; chat,
+ *    date and the rest are applied to what it returns. Given the chat and date
+ *    range as well, Postgres underestimated a busy chat's month (22,747 rows
+ *    estimated, 303,348 read) and walked it through `messages_page`, computing
+ *    `search_vector()` on every row: 26–70 s, where the index alone answered in
+ *    under a second (Nov 2026). Its cost is now the term's matches across the
+ *    account. A plan with no index terms at all (emoji, punctuation) keeps the
+ *    plain filtered read — there is nothing to fence.
  *
  * Never one ordered `LIMIT` query instead: Postgres estimates a prefix search
  * (`'invoice':*`) at a default ~0.5% of rows, decides a newest-first walk will
@@ -285,34 +318,49 @@ function fullTextMatchesAll(
  * account, against ~160 ms this way.
  *
  * `need` is how many matches the page's `LIMIT`/`OFFSET` can consume
- * (offset + limit + 1). `where` must hold the session predicate and every filter
- * that narrows the set, written against alias `m`; it runs inside both steps.
+ * (offset + limit + 1). `where` holds the session predicate and every filter
+ * that narrows the set, against alias `m`, naming only `session_id`, `chat_id`,
+ * `message_id`, `date`, `deleted_at`, `service_action` and `from_me` — the
+ * columns both steps carry; `window` is the subset of it an ordered index serves.
  */
 function fullTextHits(
   sql: Sql,
   options: {
+    sessionId: string
+    window: PendingQuery<Row[]>
     where: PendingQuery<Row[]>
-    match: (text: PendingQuery<Row[]>) => PendingQuery<Row[]>
+    plan: TelegramSearchPlan
     oldest: boolean
     need: number
   },
 ): PendingQuery<Row[]> {
   const direction = options.oldest ? sql`ASC` : sql`DESC`
-  return sql`
-    recent AS MATERIALIZED (
-      SELECT r.chat_id, r.message_id, r.date FROM (
-        SELECT m.chat_id, m.message_id, m.date, m.text FROM telegram.messages m
-        WHERE ${options.where}
-        ORDER BY m.date ${direction}, m.message_id ${direction}
-        LIMIT ${TELEGRAM_SEARCH_WINDOW}) r
-      WHERE TRUE ${options.match(sql`r.text`)}
-      ORDER BY r.date ${direction}, r.message_id ${direction}
-      LIMIT ${options.need}),
+  const { index, rest, indexed, rechecked } = fullTextClauses(sql, sql`m.text`, options.plan)
+  const short = sql`(SELECT count(*) FROM recent) < ${options.need}`
+  const columns = sql`m.session_id, m.chat_id, m.message_id, m.date, m.deleted_at, m.service_action, m.from_me`
+  const older = indexed
+    ? sql`
+    matched AS MATERIALIZED (
+      SELECT ${columns}${rechecked ? sql`, m.text` : sql``} FROM telegram.messages m
+      WHERE ${short} AND m.session_id = ${options.sessionId} ${index}),
+    older AS (
+      SELECT m.chat_id, m.message_id, m.date FROM matched m
+      WHERE ${options.where} ${rest}),`
+    : sql`
     older AS MATERIALIZED (
       SELECT m.chat_id, m.message_id, m.date FROM telegram.messages m
-      WHERE (SELECT count(*) FROM recent) < ${options.need}
-        AND ${options.where}
-        ${options.match(sql`m.text`)}),
+      WHERE ${short} AND ${options.where} ${rest}),`
+  return sql`
+    recent AS MATERIALIZED (
+      SELECT m.chat_id, m.message_id, m.date FROM (
+        SELECT ${columns}, m.text FROM telegram.messages m
+        WHERE ${options.window}
+        ORDER BY m.date ${direction}, m.message_id ${direction}
+        LIMIT ${TELEGRAM_SEARCH_WINDOW}) m
+      WHERE ${options.where} ${index} ${rest}
+      ORDER BY m.date ${direction}, m.message_id ${direction}
+      LIMIT ${options.need}),
+    ${older}
     hits AS (
       SELECT * FROM recent WHERE (SELECT count(*) FROM recent) >= ${options.need}
       UNION ALL
@@ -719,10 +767,12 @@ export async function listTelegramAccountMessages(
   const oldest = options.order === 'oldest'
   const plan = terms && await fullTextSearchReady(instance, query) ? telegramSearchPlan(terms, 'q') : undefined
 
-  // Exactly the index's predicate, plus the service filter it cannot carry.
-  const where = (sql: Sql) => sql`
+  // The ordered window (`messages_session_date`), then the service filter.
+  const window = (sql: Sql) => sql`
     m.session_id = ${sessionId}
-    AND m.deleted_at IS NULL
+    AND m.deleted_at IS NULL`
+  const where = (sql: Sql) => sql`
+    ${window(sql)}
     AND m.service_action IS NULL`
   const match = (sql: Sql, text: PendingQuery<Row[]>) => {
     if (plan) return fullTextMatchesAll(sql, text, plan)
@@ -745,7 +795,7 @@ export async function listTelegramAccountMessages(
   const rows = await guarded('read messages', () => query(sql => plan
     // Full-text search: the matches first (fullTextHits), then the page's rows.
     ? sql<MessageDbRow[]>`
-      WITH ${fullTextHits(sql, { where: where(sql), match: text => match(sql, text), oldest, need: skip + options.limit + 1 })}
+      WITH ${fullTextHits(sql, { sessionId, window: window(sql), where: where(sql), plan, oldest, need: skip + options.limit + 1 })}
       SELECT ${columns(sql)}
       FROM hits h
       JOIN telegram.messages m ON m.session_id = ${sessionId} AND m.chat_id = h.chat_id AND m.message_id = h.message_id
@@ -808,16 +858,21 @@ export async function searchTelegramMessages(
   assertSearchTerms(options.terms)
   const plan = await fullTextSearchReady(instance, query) ? telegramSearchPlan(options.terms, 'query') : undefined
 
-  // Every filter that narrows the set, so the full-text path's recent window
-  // holds only messages that could match — a chat-scoped search reads that
-  // chat's newest messages, not the account's.
-  const where = (sql: Sql) => sql`
+  // The full-text path's recent window takes what an ordered index answers —
+  // the session, one chat by `=` (`messages_page`), the date range — so a
+  // chat-scoped search reads that chat's newest messages. A list of chats stays
+  // a filter (see `fullTextHits`).
+  const oneChat = options.chatId
+    ?? (options.allowedChatIds?.length === 1 ? options.allowedChatIds[0] : undefined)
+  const window = (sql: Sql) => sql`
     m.session_id = ${sessionId}
     AND m.deleted_at IS NULL
-    ${options.chatId ? sql`AND m.chat_id = ${options.chatId}` : sql``}
-    ${options.allowedChatIds ? sql`AND m.chat_id = ANY(${options.allowedChatIds}::bigint[])` : sql``}
+    ${oneChat ? sql`AND m.chat_id = ${oneChat}` : sql``}
     ${since ? sql`AND m.date >= ${since}` : sql``}
-    ${until ? sql`AND m.date <= ${until}` : sql``}
+    ${until ? sql`AND m.date <= ${until}` : sql``}`
+  const where = (sql: Sql) => sql`
+    ${window(sql)}
+    ${options.allowedChatIds ? sql`AND m.chat_id = ANY(${options.allowedChatIds}::bigint[])` : sql``}
     ${options.fromMe === undefined ? sql`` : sql`AND m.from_me = ${options.fromMe}`}`
   const columns = (sql: Sql) => sql`
     m.chat_id::text AS chat_id, c.title AS chat_title,
@@ -832,7 +887,7 @@ export async function searchTelegramMessages(
   const rows = await guarded('search messages', () => query(sql => plan
     // Full-text search: the matches first (fullTextHits), then their rows.
     ? sql<Hit[]>`
-      WITH ${fullTextHits(sql, { where: where(sql), match: text => fullTextMatchesAll(sql, text, plan), oldest: false, need: options.limit + 1 })}
+      WITH ${fullTextHits(sql, { sessionId, window: window(sql), where: where(sql), plan, oldest: false, need: options.limit + 1 })}
       SELECT ${columns(sql)}
       FROM hits h
       JOIN telegram.messages m ON m.session_id = ${sessionId} AND m.chat_id = h.chat_id AND m.message_id = h.message_id
