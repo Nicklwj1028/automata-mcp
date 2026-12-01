@@ -929,12 +929,12 @@ Evolution answers with `Connection Closed` (or `not connected` / `connection
 lost`) records the time on the connection (`socket_dead_seen_at`, at most once a
 minute). So do sends Evolution accepts but WhatsApp never acknowledges: on a
 wedged account a send still answers 200, but its stored row stays `PENDING`.
-Two minutes after each send the app reads that status back — the `"Message"`
+Ten minutes after each send the app reads that status back — the `"Message"`
 row and, while that still says `PENDING`, the send's receipts in
 `"MessageUpdate"`, since Evolution often records an ack there without updating
 the row. A role without the `"MessageUpdate"` grant above gets no signal from
-sends at all, rather than false alarms. Two sends to people in a row still
-`PENDING` record the time of the later send. One stray `PENDING` changes
+sends at all, rather than false alarms. Three sends to people in a row still
+`PENDING` record the time of the latest send. One stray `PENDING` changes
 nothing — they happen on healthy accounts too. Neither does a send still `PENDING`
 when a message has arrived since it, and a message arriving between two
 misses starts the count again: received messages come in over the same
