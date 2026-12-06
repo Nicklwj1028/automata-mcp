@@ -261,7 +261,7 @@ export class SyncStore {
    *
    * **A copy that changes nothing writes nothing (#351).** Re-deliveries are the
    * norm (live, catch-up, fill-forward, backfill overlap), and each rewrite of an
-   * unchanged row left a dead tuple plus entries in every index, the trigram GIN
+   * unchanged row left a dead tuple plus entries in every index, the text GIN
    * included — enough dead pages that every autovacuum ran its full index pass and
    * stalled other sessions' writes into statement_timeout. So the conflict clause
    * also requires the row to differ from what SET would write, over the same

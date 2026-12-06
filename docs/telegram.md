@@ -115,9 +115,11 @@ quiet hour.
 Migration `0010` adds full-text search over message text: the `btree_gin`
 extension, three functions (`telegram.search_segment`, `telegram.search_vector`,
 `telegram.search_query`) and the index `messages_text_fts`. Message search moves
-to it from the older trigram index, which a later migration drops. On a copy of a
-45-million-message table it was 3.5 GB against 7.6 GB for the trigram index, and
-searches were as fast or faster.
+to it from the older trigram index `messages_text_trgm`, which migration `0011`
+then drops. On a copy of a 45-million-message table it was 3.5 GB against 7.6 GB
+for the trigram index, and searches were as fast or faster. In production, a week
+after the switch, the full-text index was 5.8 GB and the trigram index, unused by
+then, 14 GB.
 
 The migration builds the index only while `telegram.messages` is under 256 MB.
 On a larger table it would hold a write lock for the whole build (about 20
@@ -155,6 +157,24 @@ DROP INDEX CONCURRENTLY telegram.messages_text_fts;
 `SELECT indisvalid FROM pg_index WHERE indexrelid = 'telegram.messages_text_fts'::regclass`
 is `true` once it is ready; the app starts using it within ten minutes, on each
 bridge's database separately.
+
+Migration `0011` drops `messages_text_trgm`, but only where `messages_text_fts`
+is already valid; without either index every search would read the account's
+whole history. If you built the full-text index by hand after upgrading, the
+trigram index is still there: search no longer uses it, every insert still
+writes to it, and the bridge logs a warning at every start until it is gone.
+Drop it once the full-text index is valid, again from `psql`:
+
+```sql
+SET statement_timeout = 0;
+DROP INDEX CONCURRENTLY IF EXISTS telegram.messages_text_trgm;
+```
+
+On a busy database, dropping it this way before upgrading is also gentler than
+letting `0011` do it: the migration's plain `DROP INDEX` needs a brief exclusive
+lock on `telegram.messages`, and if it waits more than 5 seconds for one the
+bridge exits and restarts to try again. The `pg_trgm` extension stays either way
+(the older search and the WhatsApp search index use it).
 
 How search matches, once the index is used: a search word matches whole words,
 or the start of a word when it has 4 or more letters (`invoic` finds
